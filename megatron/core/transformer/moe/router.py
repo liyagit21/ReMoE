@@ -87,6 +87,7 @@ class Router(ABC, MegatronModule):
         self.layer_number = layer_number
 
 
+# 每个token路由到分数最高的K个专家
 class TopKRouter(Router):
     """Route each token to the top-k experts."""
 
@@ -98,8 +99,8 @@ class TopKRouter(Router):
         """
         super().__init__(config=config)
         self.topk = self.config.moe_router_topk
-        self.routing_type = self.config.moe_router_load_balancing_type
-        self.input_jitter = None
+        self.routing_type = self.config.moe_router_load_balancing_type  # 负载均衡策略类型
+        self.input_jitter = None  # 用于存储噪声的分布式对象
 
     def sinkhorn_load_balancing(self, logits: torch.Tensor):
         """Apply sinkhorn routing to the logits tensor.
@@ -122,7 +123,7 @@ class TopKRouter(Router):
         assert self.config.moe_aux_loss_coeff == 0, "Sinkhorn routing does not support aux loss."
         if self.training:
             with torch.no_grad():
-                norm_logits = sinkhorn(
+                norm_logits = sinkhorn(     # 对每一行归一化（让每个 Token 分配给专家的总概率为 1; 对每一列归一化（让每个专家获得的 Token 总概率均衡）
                     logits.to(dtype=torch.float32)
                 )  # explicit fp32 conversion for stability
                 _, indices = torch.topk(norm_logits, k=self.topk, dim=1)
@@ -144,7 +145,13 @@ class TopKRouter(Router):
             probs (torch.Tensor): The probabilities of token to experts assignment.
             indices (torch.Tensor): The mask of token to experts assignment.
         """
-        probs, routing_map, tokens_per_expert = topk_softmax_with_capacity(
+        
+        """
+        probs:每个token对其选中的Top-K专家的概率权重（未经过Load Balancing梯度调整的）
+        routing_map:二进制掩码，指示哪个Token去了哪个Expert
+        tokens_per_expert:每个专家实际分配到的Token数量[num_experts]
+        """
+        probs, routing_map, tokens_per_expert = topk_softmax_with_capacity(   # 容量控制，处理专家容量不足时的Token丢弃或填充策略
             logits,
             self.topk,
             capacity_factor=self.config.moe_expert_capacity_factor,
@@ -157,6 +164,7 @@ class TopKRouter(Router):
         if self.training:
             # Apply load balancing loss
             scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
+            # 将Loss附加到probs上返回，这样做的目的是Loss的梯度会反向传播修改Logits（Router的权重），但不会改变probs在本次前向传播的数值，保证本次推理正常进行
             probs = self.apply_load_balancing_loss(scores, tokens_per_expert, activation=probs)
         return probs, routing_map
 
@@ -180,12 +188,18 @@ class TopKRouter(Router):
         """
         moe_aux_loss_coeff = self.config.moe_aux_loss_coeff
         sequence_partition_group = None
+        # 1. 处理并行环境的系数
+        # 多卡并行环境下，损失系数需要根据并行度进行调整，保证各卡看到的Loss一致
         if self.config.moe_token_dispatcher_type == "alltoall_seq":
             sequence_partition_group = parallel_state.get_context_parallel_group()
-            moe_aux_loss_coeff /= parallel_state.get_tensor_model_parallel_world_size()
+            moe_aux_loss_coeff /= parallel_state.get_tensor_model_parallel_world_size() # TP缩放
         else:
             sequence_partition_group = parallel_state.get_tensor_and_context_parallel_group()
 
+        # 2. 计算Load Balancing Loss
+        # 这是 Switch Transformer 提出的经典算法：Loss = 系数 *（Expert的重要性分数*Expert接收的Token数）
+        # 理想状态下：如果一个专家很重要（分数很高），它应该处理更多的Token.
+        # 优化目标：最小化这个Loss，意味着让每个专家接收的Token数与其重要性成正比（均匀分配）
         aux_loss = switch_load_balancing_loss_func(
             probs,
             num_local_tokens_per_expert,
@@ -193,6 +207,7 @@ class TopKRouter(Router):
             moe_aux_loss_coeff,
             sequence_partition_group=sequence_partition_group,
         )
+        # 3. 记录Loss用于监控
         save_to_aux_losses_tracker(
             "load_balancing_loss",
             aux_loss / moe_aux_loss_coeff,
@@ -200,6 +215,10 @@ class TopKRouter(Router):
             self.config.num_layers,
             reduce_group=sequence_partition_group,
         )
+        
+        # 4. 自动缩放并附加梯度
+        # MoEAuxLossAutoScaler通常是一个自定义的 autograd Function
+        # 在反向的时候将aux_loss加到总loss中，在前向的时候原样返回activation
         activation = MoEAuxLossAutoScaler.apply(activation, aux_loss)
         return activation
 
@@ -260,8 +279,10 @@ class TopKRouter(Router):
         logits = logits.view(-1, self.config.num_moe_experts)
 
         # Apply Z-Loss
+        # 应用Z-Loss：防止Logits数值过大，增强数值稳定性
         logits = self.apply_z_loss(logits)
 
+        # 处理序列并行：如果是 'alltoall_seq' 模式，需要从并行区域收集Logits
         if self.config.moe_token_dispatcher_type == "alltoall_seq":
             # Gather the logits from the TP region
             logits = gather_from_sequence_parallel_region(logits)

@@ -3,7 +3,7 @@
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-GPUS_PER_NODE=${1:-"1"}
+GPUS_PER_NODE=${1:-"8"}
 MASTER_ADDR=${MASTER_ADDR:-"localhost"}
 MASTER_PORT=${MASTER_PORT:-"6000"}
 NNODES=${SLURM_NNODES:-"1"}
@@ -15,7 +15,7 @@ TRAIN_ITERS=${2:-"60000"}
 MICRO_BATCH_SIZE=${3:-"16"}
 NUM_EXPERTS=${4:-"8"}
 GRANILARITY=${5:-"1"}
-PROJECT_NAME=${6:-"test"}
+PROJECT_NAME=${6:-"train_llama_182m_remoe"}
 
 CHECKPOINT_PATH="./logs/$PROJECT_NAME"
 mkdir -p $CHECKPOINT_PATH
@@ -80,6 +80,10 @@ PILE_DATASET="\
 1.0 \
 ../pile_gpt2/29_text_document"
 
+PILE_VAL_DATASET="../pile_gpt_val/val_text_document"
+
+PILE_TEST_DATASET="../pile_gpt_test/test_text_document"
+
 DISTRIBUTED_ARGS=(
     --nproc_per_node $GPUS_PER_NODE
     --nnodes $NNODES
@@ -128,11 +132,13 @@ MOE_ARGS=(
 )
 
 DATA_ARGS=(
-    --vocab-file ../gpt2-vocab.json \
-    --merge-file ../gpt2-merges.txt \
+    --vocab-file ./gpt2-vocab.json \
+    --merge-file ./gpt2-merges.txt \
     --make-vocab-size-divisible-by 1024 \
-    --data-path $PILE_DATASET
-    --split 969,30,1
+    --train-data-path $PILE_DATASET
+    --valid-data-path $PILE_VAL_DATASET
+    --test-data-path $PILE_TEST_DATASET
+    # --split 969,30,1
 )
 
 TRAINING_ARGS=(
@@ -158,7 +164,7 @@ MODEL_PARALLEL_ARGS=(
 LOGGING_ARGS=(
     --log-interval 10
     --log-throughput 
-    --save-interval 5000
+    --save-interval 70000  # 5000
     --eval-interval 1000
     --eval-iters 100
     --save $CHECKPOINT_PATH
@@ -166,12 +172,12 @@ LOGGING_ARGS=(
     --tensorboard-dir "${CHECKPOINT_PATH}/tensorboard"
 )
 
-if [ -n "${WANDB_API_KEY}" ]; then
-    LOGGING_ARGS+=(
-        --wandb-project "ReMoE"
-        --wandb-exp-name $PROJECT_NAME
-    )
-fi
+# if [ -n "${WANDB_API_KEY}" ]; then
+LOGGING_ARGS+=(
+    --wandb-project "ReMoE"
+    --wandb-exp-name $PROJECT_NAME
+)
+# fi
 
 
 torchrun ${DISTRIBUTED_ARGS[@]} pretrain_gpt.py \

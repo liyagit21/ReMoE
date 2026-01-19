@@ -40,7 +40,10 @@ def switch_load_balancing_loss_func(
     if sequence_partition_group is not None:
         # We can keep `aggregated_probs_per_expert` local since we don't need the gradient for
         # `tokens_per_expert`, saving one allreduce operation for `aggregated_probs_per_expert`.
+        # 如果开启了序列并行或上下文并行，需要收集全局的Token统计信息
         num_sub_sequence = torch.distributed.get_world_size(sequence_partition_group)
+        # 将所有卡上的tokens_per_expert求和，得到全局的负载情况
+        # 这里只需要得到全局的fi就行，不用得到全局的Pi，省去了对Pi[num_tokens,num_experts]的通信成本，求梯度时数学上是等价的
         torch.distributed.all_reduce(tokens_per_expert, group=sequence_partition_group)
 
     num_tokens = probs.shape[0] * num_sub_sequence
@@ -49,7 +52,7 @@ def switch_load_balancing_loss_func(
     # The formula of aux_loss: aux_loss = sum((probs_per_expert/num_tokens) *
     # (tokens_per_expert/(num_tokens*topk))) * num_experts * moe_aux_loss_coeff.
     # This can be simplified to fuse the division and multiplication operations.
-    aggregated_probs_per_expert = probs.sum(dim=0)
+    aggregated_probs_per_expert = probs.sum(dim=0)    # 对应公式中的Pi，即第i个专家的重要性之和
     aux_loss = torch.sum(aggregated_probs_per_expert * tokens_per_expert) * (
         num_experts * moe_aux_loss_coeff / (num_tokens * num_tokens * topk)
     )
@@ -107,11 +110,17 @@ def get_capacity(num_tokens: int, num_experts: int, capacity_factor: float, min_
     return capacity
 
 
+# 解决混合精度训练（如 FP16）或特定优化器（如 AdamW）场景下，MoE 辅助损失的数值稳定性问题
+# 确保辅助损失的梯度与主任务损失保持完全一致，防止因缩放比例不匹配导致训练崩溃或MoE负载均衡失效
+# 该类将辅助损失“寄生”在前向传播的输出张量output上，并在反向传播时手动为辅助损失生成一个与主损失同步的缩放梯度
 class MoEAuxLossAutoScaler(torch.autograd.Function):
     """An AutoScaler that compute and scales the grad for auxiliary loss."""
 
-    main_loss_backward_scale: torch.Tensor = torch.tensor(1.0)
+    # 状态共享
+    # 类级别的静态变量，用于存储当前的反向传播缩放因子，在混合精度训练中，外部逻辑会调用set_loss_scale将其更新为当前Scaler值
+    main_loss_backward_scale: torch.Tensor = torch.tensor(1.0) 
 
+    # 透明转发+状态保存（保存aux_loss，以供反向传播使用)
     @staticmethod
     def forward(ctx, output: torch.Tensor, aux_loss: torch.Tensor):
         """Preserve the aux_loss by storing it in the context to avoid garbage collection.
@@ -126,6 +135,7 @@ class MoEAuxLossAutoScaler(torch.autograd.Function):
         ctx.save_for_backward(aux_loss)
         return output
 
+    # 手动注入梯度
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         """Compute and scale the gradient for auxiliary loss..
@@ -139,9 +149,12 @@ class MoEAuxLossAutoScaler(torch.autograd.Function):
         """
         (aux_loss,) = ctx.saved_tensors
         aux_loss_backward_scale = MoEAuxLossAutoScaler.main_loss_backward_scale
+        # 关键：构造一个全为auxiliary_scale的张量作为aux_loss的梯度，从原始的1.0缩放成auxiliary_scale
         scaled_aux_loss_grad = torch.ones_like(aux_loss) * aux_loss_backward_scale
         return grad_output, scaled_aux_loss_grad
 
+    # 动态更新缩放因子，通常在训练循环的每一步或每次Backward之前被调用
+    # 保证如果主损失采用动态Loss Scaling，辅助损失的缩放因子也同步更新，避免步长不一致
     @staticmethod
     def set_loss_scale(scale: torch.Tensor):
         """set the scale of the aux loss.

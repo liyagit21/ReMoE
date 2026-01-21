@@ -4,9 +4,17 @@ import math
 from typing import Optional
 
 import torch
+from torch.distributed import get_process_group_ranks
 
 from megatron.core import parallel_state
 
+def print_rank_0(message):
+    """If distributed is initialized, print only on rank 0."""
+    if torch.distributed.is_initialized():
+        if torch.distributed.get_rank() == 0:
+            print(message, flush=True)
+    else:
+        print(message, flush=True)
 
 def switch_load_balancing_loss_func(
     probs: torch.Tensor,
@@ -58,6 +66,73 @@ def switch_load_balancing_loss_func(
     )
     return aux_loss
 
+def sparsity_loss_func(
+    probs: torch.Tensor,
+    thres: torch.Tensor,
+    tokens_per_expert: torch.Tensor,
+    topk: int,
+    sequence_partition_group=None,
+    smooth_factor=10,
+):
+
+    # target_sparsity = 0.5
+    """控制整体稀疏度，支持序列并行/上下文并行"""
+    num_sub_sequence = 1
+    
+    D = probs.detach() - thres 
+    # 直接使用Sigmoid近似阶跃函数
+    positive_activations = torch.sigmoid(smooth_factor * D)
+    
+    # expert_sparsity = positive_activations.mean(dim=0)
+    
+    # if sequence_partition_group is not None:
+    #     torch.distributed.all_reduce(expert_sparsity, op=dist.ReduceOp.MEAN, group=sequence_partition_group)
+    
+    expert_sparsity_sum = positive_activations.sum(dim=0)
+    # print_rank_0(f"****expert_sparsity_sum1:{expert_sparsity_sum}")
+    
+    # if sequence_partition_group is not None:
+    #     num_sub_sequence = torch.distributed.get_world_size(sequence_partition_group)
+    #     torch.distributed.all_reduce(expert_sparsity_sum, group=sequence_partition_group, op=torch.distributed.ReduceOp.SUM)
+    #     # print_rank_0("****expert_sparsity_sum2", expert_sparsity_sum)
+    world_size = torch.distributed.get_world_size()
+    # print_rank_0(f"****world_size:{world_size}")
+    
+    if world_size > 0:
+        torch.distributed.all_reduce(expert_sparsity_sum, op=torch.distributed.ReduceOp.SUM) 
+        # print_rank_0(f"****expert_sparsity_sum2:{expert_sparsity_sum}")
+    
+    num_tokens = probs.shape[0]*world_size
+    # print_rank_0(f"****num_tokens:{num_tokens}")
+    
+    expert_sparsity = expert_sparsity_sum / num_tokens
+    # print_rank_0("***probs.shape[0]", probs.shape[0])
+    # print_rank_0("*** num_sub_sequence",  num_sub_sequence)
+    
+    # print_rank_0(f"****expert_sparsity{expert_sparsity}")
+    
+    target = torch.tensor(topk / probs.shape[1], device=D.device, dtype=D.dtype)
+    target = target.expand_as(expert_sparsity) 
+    # print_rank_0("****target", target)
+
+    # 计算每个专家（列）的稀疏度
+    expert_sparsity_loss = torch.nn.functional.mse_loss(expert_sparsity, target)
+    # print_rank_0("****expert_sparsity_loss", expert_sparsity_loss)
+    
+    # 添加熵正则化以鼓励更明确的决策
+    # 熵正则化部分：
+    # 熵是基于概率分布的，局部熵求平均通常等于全局熵（假设分布一致）或者差异不大。
+    # 为了节省通信开销，熵通常在局部计算即可，或者视为加在局部样本上的正则项。
+    # 如果为了严格的全局一致性，也可以对熵进行 AllReduce，但通常不必要。
+    entropy_loss = _entropy_regularization(positive_activations)
+    total_loss = 1e-1 * (expert_sparsity_loss + 0.1 * entropy_loss)  # 一个是全局的一个是局部的。这能成吗？
+    return total_loss
+  
+def _entropy_regularization(probs):
+    """鼓励概率接近0或1（减少模糊性）"""
+    entropy = -probs * torch.log(probs + 1e-10) - (1 - probs) * torch.log(1 - probs + 1e-10)
+    return torch.mean(entropy)
+      
 
 def z_loss_func(logits, z_loss_coeff):
     """Encourages the router's logits to remain small to enhance stability.

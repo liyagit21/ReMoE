@@ -1490,6 +1490,8 @@ def train(forward_step_func, model, optimizer, opt_param_scheduler,
         moe_relu_sparsity = None
         moe_relu_l1_reg_coeff = None
         # Update the l1 regularization coefficient if using ReLU router
+        # 动态调整L1正则化系数，从而控制MoE的激活稀疏度
+        # config.moe_relu_sparsity变成了：在整个分布式系统（所有DP和PP进程）中，所有Layer和所有 Microbatch 的激活稀疏度的总平均值
         if config.moe_relu_routing:
             # calculate the average sparsity
             config.moe_relu_sparsity /= config.num_layers * num_microbatches

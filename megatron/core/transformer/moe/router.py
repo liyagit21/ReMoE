@@ -14,6 +14,7 @@ from megatron.core.transformer.moe.moe_utils import (
     switch_load_balancing_loss_func,
     topk_softmax_with_capacity,
     z_loss_func,
+    sparsity_loss_func,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -460,5 +461,181 @@ class ReLURouter(Router):
         logits = logits.view(-1, self.config.num_moe_experts)
 
         scores, routing_map = self.routing(logits)
+
+        return scores, routing_map
+
+
+class ThresRouter(Router):
+    """Route each token to the experts with non-zero relu outputs."""
+
+    def __init__(self, config: TransformerConfig) -> None:
+        """Initialize the relu router.
+
+        Args:
+            config (TransformerConfig): The configuration for the transformer model.
+        """
+        super().__init__(config=config)
+        
+        self.thres_weight = torch.nn.Parameter(
+            torch.empty((self.config.num_moe_experts, self.config.hidden_size), dtype=torch.float32)
+        )
+        # if config.perform_initialization:
+        #     config.init_method(self.thres_weight)   # 阈值权重的初始化方式再确认一下
+        torch.nn.init.uniform_(self.thres_weight, 0, 0.01)
+        self.thres_weight.data = self.thres_weight.data.to(dtype=config.params_dtype)    
+        setattr(self.thres_weight, 'sequence_parallel', config.sequence_parallel)    
+            
+        self.topk = self.config.moe_router_topk
+        self.target_sparsity = 1 - self.topk / self.num_experts
+        self.input_jitter = None
+        
+    def gating(self, input: torch.Tensor):
+        """Forward pass of the router gate.
+
+        Args:
+            input (torch.Tensor): Input tensor.
+
+        Returns:
+            torch.Tensor: Logits tensor.
+        """
+        if self.weight.device.type == 'cpu':
+            # move weights to GPU
+            self.weight.data = self.weight.data.to(device=torch.cuda.current_device())
+        if self.thres_weight.device.type == 'cpu':
+            # move thres_weights to GPU
+            self.thres_weight.data = self.thres_weight.data.to(device=torch.cuda.current_device())   
+        logits = torch.nn.functional.linear(input, self.weight)
+        thres = torch.nn.functional.linear(input, self.thres_weight)
+        return logits, thres    
+
+
+    def apply_input_jitter(self, input: torch.Tensor):
+        """Add noise to the input tensor.
+        Refer to https://arxiv.org/abs/2101.03961.
+
+        Args:
+            input (Tensor): Input tensor.
+
+        Returns:
+            Tensor: Jittered input.
+        """
+        if self.config.moe_input_jitter_eps is not None:
+            eps = self.config.moe_input_jitter_eps
+            if self.input_jitter is None:
+                self.input_jitter = torch.distributions.uniform.Uniform(
+                    torch.tensor(1.0 - eps, device=input.device),
+                    torch.tensor(1.0 + eps, device=input.device),
+                ).rsample
+            return input * self.input_jitter(input.shape)
+        else:
+            return input
+
+    def thres_load_balancing(self, logits: torch.Tensor, thres: torch.Tensor):
+        """Apply load balancing L1 regularization loss to the ReLU output.
+
+        Args:
+            logits (torch.Tensor): Logits tensor after gating, shape: [num_tokens, num_experts].
+
+        Returns:
+            probs (torch.Tensor): The probabilities of token to experts assignment, shape [num_tokens, num_experts].
+            routing_map (torch.Tensor): The mapping of token to experts assignment, shape [num_tokens, num_experts].
+        """
+        
+        probs = torch.tanh(logits)   
+        thres = torch.tanh(thres)
+        routing_map = probs > thres
+        if self.training and torch.is_grad_enabled():
+            num_local_tokens_per_expert = routing_map.sum(dim=0)
+            # print("***num_local_tokens_per_expert", num_local_tokens_per_expert, flush=True)
+            # print("***num_local_tokens_all", num_local_tokens_per_expert.sum(), flush=True)
+            # Apply sparsity loss
+            probs = self.apply_sparsity_loss(probs, routing_map, thres, num_local_tokens_per_expert, activation=probs)
+            # Record the sparsity of the output
+            sparsity = 1 - routing_map.sum().float() / routing_map.numel()
+            # self.config.moe_relu_sparsity += sparsity     # 后面再改一下moe_relu_sparsity->moe_sparsity
+        return probs, routing_map
+
+    def apply_sparsity_loss(self, probs: torch.Tensor, routing_map, thres: torch.Tensor, num_local_tokens_per_expert: torch.Tensor, activation: torch.Tensor):
+        """Apply load balancing L1 regularization loss to the ReLU output.
+
+        Args:
+            probs (torch.Tensor): The probs output by the router for each token.
+                [num_tokens, num_experts]
+            num_local_tokens_per_expert (torch.Tensor): The number of tokens per expert.
+                [num_experts]
+            activation (torch.Tensor): The activation tensor to attach the gradient function to.
+
+        Returns:
+            torch.Tensor: The activation tensor with the attached gradient function.
+        """
+        # l1_reg_coeff = self.config.moe_relu_l1_reg_coeff.item()
+
+        sequence_partition_group = None
+        if self.config.moe_token_dispatcher_type == "alltoall_seq":
+            sequence_partition_group = parallel_state.get_context_parallel_group()
+            # l1_reg_coeff /= parallel_state.get_tensor_model_parallel_world_size()
+        else:
+            sequence_partition_group = parallel_state.get_tensor_and_context_parallel_group()
+
+        # L1 regularization with load balancing shares the same formula with switch load balancing loss:
+        # l1_reg = sum((probs_per_expert/num_tokens) *
+        # (tokens_per_expert/(num_tokens*topk))) * num_experts * l1_reg_coeff.
+        sparsity_loss = sparsity_loss_func(
+            probs*routing_map,
+            thres,
+            num_local_tokens_per_expert,
+            self.topk,
+            sequence_partition_group=sequence_partition_group,
+        )
+
+        save_to_aux_losses_tracker(
+            "sparsity_loss",
+            sparsity_loss,    # l1_reg / l1_reg_coeff
+            self.layer_number,
+            self.config.num_layers,
+            reduce_group=sequence_partition_group,
+        )
+        activation = MoEAuxLossAutoScaler.apply(activation, sparsity_loss)
+        return activation
+
+    def routing(self, logits: torch.Tensor, thres: torch.Tensor):
+        """ReLU routing function
+
+        Args:
+            logits (torch.Tensor): Logits tensor after gating, shape: [num_tokens, num_experts].
+
+        Returns:
+            probs (torch.Tensor): The probabilities of token to experts assignment, shape [num_tokens, num_experts].
+            routing_map (torch.Tensor): The mapping of token to experts assignment, shape [num_tokens, num_experts].
+        """
+        logits = logits.view(-1, self.config.num_moe_experts)
+        thres = thres.view(-1, self.config.num_moe_experts)
+        
+
+        if self.config.moe_token_dispatcher_type == "alltoall_seq":
+            # Gather the logits from the TP region
+            logits = gather_from_sequence_parallel_region(logits)
+            thres = gather_from_sequence_parallel_region(thres)
+
+        scores, routing_map = self.thres_load_balancing(logits, thres)
+
+        return scores, routing_map
+
+    def forward(self, input: torch.Tensor):
+        """
+        Forward pass of the router.
+
+        Args:
+            input (torch.Tensor): Input tensor.
+        """
+        self.hidden = input.shape[-1]
+
+        # Apply input jitter
+        input = self.apply_input_jitter(input)
+        logits, thres = self.gating(input)
+        
+        # logits = logits.view(-1, self.config.num_moe_experts)
+
+        scores, routing_map = self.routing(logits, thres)
 
         return scores, routing_map

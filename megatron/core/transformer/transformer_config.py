@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from megatron.core.transformer.enums import AttnBackend
 
 from ..model_parallel_config import ModelParallelConfig
-from ..utils import get_te_version, init_method_normal, is_te_min_version, scaled_init_method_normal
+from ..utils import get_te_version, init_method_normal, init_method_uniform, is_te_min_version, scaled_init_method_normal
 
 
 @dataclass
@@ -331,6 +331,9 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_relu_routing: bool = False
     """Use ReLU as the routing function for MoE."""
+    
+    moe_thres_routing: bool = False
+    """Use threshold routing for MoE."""
 
     moe_relu_l1_reg_coeff_init: float = 1e-8
     """Initial value of L1 regularization coefficient for ReLU routing (\lambda_0 in the paper)."""

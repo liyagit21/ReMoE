@@ -6,7 +6,7 @@ from typing import Optional
 import torch
 from torch.distributed import get_process_group_ranks
 
-from megatron.core import parallel_state
+from megatron.core import parallel_state, mpu, tensor_parallel
 
 def print_rank_0(message):
     """If distributed is initialized, print only on rank 0."""
@@ -71,6 +71,7 @@ def sparsity_loss_func(
     thres: torch.Tensor,
     tokens_per_expert: torch.Tensor,
     topk: int,
+    moe_sparsity_loss_coeff,
     sequence_partition_group=None,
     smooth_factor=10,
 ):
@@ -89,22 +90,28 @@ def sparsity_loss_func(
     #     torch.distributed.all_reduce(expert_sparsity, op=dist.ReduceOp.MEAN, group=sequence_partition_group)
     
     expert_sparsity_sum = positive_activations.sum(dim=0)
-    # print_rank_0(f"****expert_sparsity_sum1:{expert_sparsity_sum}")
+    # print_rank_0(f"****expert_sparsity_sum1:{expert_sparsity_sum.clone()}")
+    # expert_sparsity_sum_3 = expert_sparsity_sum.clone()
     
-    # if sequence_partition_group is not None:
-    #     num_sub_sequence = torch.distributed.get_world_size(sequence_partition_group)
-    #     torch.distributed.all_reduce(expert_sparsity_sum, group=sequence_partition_group, op=torch.distributed.ReduceOp.SUM)
+    if sequence_partition_group is not None:
+        num_sub_sequence = torch.distributed.get_world_size(sequence_partition_group)
+        torch.distributed.all_reduce(expert_sparsity_sum, group=sequence_partition_group, op=torch.distributed.ReduceOp.SUM)
     #     # print_rank_0("****expert_sparsity_sum2", expert_sparsity_sum)
     world_size = torch.distributed.get_world_size()
     # print_rank_0(f"****world_size:{world_size}")
     
     if world_size > 0:
-        torch.distributed.all_reduce(expert_sparsity_sum, op=torch.distributed.ReduceOp.SUM) 
+        # torch.distributed.all_reduce(expert_sparsity_sum, op=torch.distributed.ReduceOp.SUM) 
         # print_rank_0(f"****expert_sparsity_sum2:{expert_sparsity_sum}")
+        
+        
+        torch.distributed.all_reduce(expert_sparsity_sum, group=mpu.get_data_parallel_group(), op=torch.distributed.ReduceOp.SUM)
+        expert_sparsity_sum /= torch.distributed.get_world_size(group=mpu.get_data_parallel_group())
+        # sum across all pipeline parallel ranks
+        torch.distributed.all_reduce(expert_sparsity_sum, group=mpu.get_pipeline_model_parallel_group(), op=torch.distributed.ReduceOp.SUM)
     
-    num_tokens = probs.shape[0]*world_size
-    # print_rank_0(f"****num_tokens:{num_tokens}")
     
+    num_tokens = probs.shape[0] * num_sub_sequence
     expert_sparsity = expert_sparsity_sum / num_tokens
     # print_rank_0("***probs.shape[0]", probs.shape[0])
     # print_rank_0("*** num_sub_sequence",  num_sub_sequence)
@@ -113,7 +120,7 @@ def sparsity_loss_func(
     
     target = torch.tensor(topk / probs.shape[1], device=D.device, dtype=D.dtype)
     target = target.expand_as(expert_sparsity) 
-    # print_rank_0("****target", target)
+    # print_rank_0(f"****target{target}")
 
     # 计算每个专家（列）的稀疏度
     expert_sparsity_loss = torch.nn.functional.mse_loss(expert_sparsity, target)
@@ -125,7 +132,7 @@ def sparsity_loss_func(
     # 为了节省通信开销，熵通常在局部计算即可，或者视为加在局部样本上的正则项。
     # 如果为了严格的全局一致性，也可以对熵进行 AllReduce，但通常不必要。
     entropy_loss = _entropy_regularization(positive_activations)
-    total_loss = 1e-1 * (expert_sparsity_loss + 0.1 * entropy_loss)  # 一个是全局的一个是局部的。这能成吗？
+    total_loss = moe_sparsity_loss_coeff * (expert_sparsity_loss + 0.1 * entropy_loss)  # 一个是全局的一个是局部的。这能成吗？
     return total_loss
   
 def _entropy_regularization(probs):

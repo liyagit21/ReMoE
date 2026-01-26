@@ -193,7 +193,7 @@ class TopKRouter(Router):
         # 多卡并行环境下，损失系数需要根据并行度进行调整，保证各卡看到的Loss一致
         if self.config.moe_token_dispatcher_type == "alltoall_seq":
             sequence_partition_group = parallel_state.get_context_parallel_group()
-            moe_aux_loss_coeff /= parallel_state.get_tensor_model_parallel_world_size() # TP缩放
+            moe_aux_loss_coeff /= parallel_state.get_tensor_model_parallel_world_size() # TP缩放，避免因梯度累计导致loss暴涨
         else:
             sequence_partition_group = parallel_state.get_tensor_and_context_parallel_group()
 
@@ -552,7 +552,7 @@ class ThresRouter(Router):
             probs = self.apply_sparsity_loss(probs, routing_map, thres, num_local_tokens_per_expert, activation=probs)
             # Record the sparsity of the output
             sparsity = 1 - routing_map.sum().float() / routing_map.numel()
-            # self.config.moe_relu_sparsity += sparsity     # 后面再改一下moe_relu_sparsity->moe_sparsity
+            self.config.moe_thres_sparsity += sparsity    
         return probs, routing_map
 
     def apply_sparsity_loss(self, probs: torch.Tensor, routing_map, thres: torch.Tensor, num_local_tokens_per_expert: torch.Tensor, activation: torch.Tensor):
@@ -568,29 +568,27 @@ class ThresRouter(Router):
         Returns:
             torch.Tensor: The activation tensor with the attached gradient function.
         """
-        # l1_reg_coeff = self.config.moe_relu_l1_reg_coeff.item()
+        moe_sparsity_loss_coeff = self.config.moe_sparsity_loss_coeff
 
         sequence_partition_group = None
         if self.config.moe_token_dispatcher_type == "alltoall_seq":
             sequence_partition_group = parallel_state.get_context_parallel_group()
-            # l1_reg_coeff /= parallel_state.get_tensor_model_parallel_world_size()
+            moe_sparsity_loss_coeff /= parallel_state.get_tensor_model_parallel_world_size()
         else:
             sequence_partition_group = parallel_state.get_tensor_and_context_parallel_group()
 
-        # L1 regularization with load balancing shares the same formula with switch load balancing loss:
-        # l1_reg = sum((probs_per_expert/num_tokens) *
-        # (tokens_per_expert/(num_tokens*topk))) * num_experts * l1_reg_coeff.
         sparsity_loss = sparsity_loss_func(
             probs*routing_map,
             thres,
             num_local_tokens_per_expert,
             self.topk,
+            moe_sparsity_loss_coeff,
             sequence_partition_group=sequence_partition_group,
         )
 
         save_to_aux_losses_tracker(
             "sparsity_loss",
-            sparsity_loss,    # l1_reg / l1_reg_coeff
+            sparsity_loss / moe_sparsity_loss_coeff,  
             self.layer_number,
             self.config.num_layers,
             reduce_group=sequence_partition_group,
